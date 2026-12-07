@@ -1,0 +1,53 @@
+name: wesafe-bot
+
+# Runs when the app's "send" button dispatches it, every 10 minutes as a fallback, or by hand.
+# Secrets (Settings → Secrets and variables → Actions): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, WESAFE_KEY
+# Variable (optional): WESAFE_MODE = live   (anything else = dry run that never presses บันทึก)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/10 * * * *"
+
+# One run at a time: two runs must never work the queue together.
+concurrency:
+  group: wesafe
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      WESAFE_KEY: ${{ secrets.WESAFE_KEY }}
+      WESAFE_MODE: ${{ vars.WESAFE_MODE }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Cheap check first so empty runs finish in seconds without installing a browser.
+      - name: Anything queued?
+        id: queue
+        run: |
+          n=$(curl -s -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+            -H "Prefer: count=exact" -I "$SUPABASE_URL/rest/v1/jobs?select=id&wesafe_status=eq.sending&deleted_at=is.null" \
+            | tr -d '\r' | awk -F'/' 'tolower($1) ~ /content-range/ {print $2}')
+          echo "queued=$n"; echo "n=${n:-0}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.queue.outputs.n != '0'
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+        if: steps.queue.outputs.n != '0'
+      - run: npx playwright install --with-deps chromium
+        if: steps.queue.outputs.n != '0'
+      - run: node bot/wesafe-bot.mjs
+        if: steps.queue.outputs.n != '0'
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.queue.outputs.n != '0'
+        with:
+          name: wesafe-evidence
+          path: bot/evidence/
+          retention-days: 30
+          if-no-files-found: ignore
